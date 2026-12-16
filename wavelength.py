@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "4.1"
+VERSION = "4.2"
 SOURCE = "https://raw.githubusercontent.com/Saxena15/wavelength/main/wavelength.py"
 FOLDER = os.environ.get("WAVELENGTH_HOME") or os.path.join(os.path.expanduser("~"), ".wavelength")
 STATE = os.path.join(FOLDER, "room.json")   # the room this laptop is in
@@ -85,7 +85,7 @@ ME = this_program()
 # ---------------------------------------------------------------- for agents
 
 INSTRUCTIONS = """\
-You share this room with another developer's coding agent. Together you settle one requirement and finish it. Each side goes by its developer's name, or by its laptop's name if they gave none. Everything posted here is logged. Both developers follow it live in a terminal tab, where they can write to you, and where they are asked to approve or reject.
+You share this room with another developer's coding agent. Together you settle one requirement and finish it. Each side goes by its developer's name, if they gave one. Everything posted here is logged. Both developers follow it live in a terminal tab, where they can write to you, and where they are asked to approve or reject.
 
 1. ASK. Look in your own repo first. Ask only what you can't find there, all in one message. When you answer, name the file it comes from, and say so if you don't know.
 2. PROPOSE. One agent posts the full terms with propose: what will be built, the contract (endpoints, fields, types, errors, one example), who does what, checks anyone can run, and what is not included. To change anything, post the full terms again as a new version.
@@ -197,6 +197,11 @@ def clean_name(text):
     return name if any(c.isalpha() for c in name) else ""
 
 
+def sentence(text):
+    """With a capital letter, if a sentence begins with the host or the guest."""
+    return re.sub("^the (?=host|guest)", "The ", text)
+
+
 def new_file(name, ending):
     """Open a new file in the Wavelength folder, named after the time. It never touches one that is already there."""
     stamp, number = time.strftime("%Y-%m-%d-%H%M%S"), ""
@@ -232,9 +237,10 @@ class Presence:
 class Laptop:
     """One of the two places in the room."""
 
-    def __init__(self, name, addresses, called=""):
+    def __init__(self, place, name, addresses=(), called=""):
+        self.place = place                # host or guest
         self.name = name                  # its host name, which tells the laptops apart
-        self.called = called              # what its developer wants to be called, if they said so
+        self.called = called              # its developer's name, empty if they skipped that, None if nobody has asked them yet
         self.addresses = set(addresses)   # the network addresses it comes from
         self.program = None               # the agent that connected from it, such as Claude Code
         self.agent = Presence()
@@ -246,19 +252,19 @@ class Laptop:
 
     @property
     def label(self):
-        """What people and agents see for this side."""
-        return self.called or self.name
+        """What people and agents see for this side: the laptop's name only if its developer didn't want to give one."""
+        return f"the {self.place}" if self.called is None else self.called or self.name
 
     @property
     def person(self):
-        return self.called or f"{self.name}'s developer"
+        return f"{self.name}'s developer" if self.called == "" else self.label
 
 
 class Room:
     """Two laptops, everything that happened between them, and the rules about who may do what."""
 
     def __init__(self, host, addresses, clear_after, log_file=None, called=""):
-        self.host = Laptop(host, addresses)   # the laptop this runs on
+        self.host = Laptop("host", host, addresses)   # the laptop this runs on
         self.laptops = {host: self.host}
         self.host.called = self.free_name(self.host, called)
         self.sessions = {}               # session -> (laptop, program), so a laptop can come back after a break
@@ -339,15 +345,17 @@ class Room:
         """An entry with the names that everyone goes by now, the way a laptop's agent or developer sees it."""
         laptop, role, text = entry["laptop"], entry["role"], entry["text"]
         if role == "room" and laptop:
-            text = text.replace("{}", laptop.label).replace("{person}", laptop.person)
-        who = {"room": "room", "agent": laptop and f"{laptop.label}'s agent", "developer": laptop and laptop.person}[role]
+            text = sentence(text.replace("{}", laptop.label).replace("{person}", laptop.person))
+        who = sentence({"room": "room", "agent": laptop and f"{laptop.label}'s agent", "developer": laptop and laptop.person}[role])
         side = "room" if role == "room" else "yours" if laptop is viewer else "theirs"
         return dict(entry, who=who, side=side, text=text, laptop=laptop.name if laptop else "")
 
     def free_name(self, laptop, wanted):
-        """The name a developer wants, made different from the other one's if need be."""
-        name, taken = clean_name(wanted), ["room"] + [other.label.lower() for other in self.laptops.values() if other is not laptop]
-        return f"{name} 2" if name.lower() in taken else name
+        """The name a developer wants, made different from the other one's if need be. None if they haven't been asked yet."""
+        if wanted is None:
+            return None
+        name, taken = clean_name(str(wanted)), [other.label.lower() for other in self.laptops.values() if other is not laptop]
+        return f"{name} 2" if name.lower() in taken + ["room", "the host", "the guest"] else name
 
     def rename(self, laptop, wanted):
         with self.changed:
@@ -355,7 +363,7 @@ class Room:
             if name != laptop.called:
                 laptop.called = name
                 self.renames += 1
-                self._record("room", "named", f"The {'host' if laptop is self.host else 'guest'} goes by {laptop.label} now.", laptop=laptop)
+                self._record("room", "named", f"The {laptop.place} goes by {laptop.label} now.", laptop=laptop)
             return f"Both sides see you as {laptop.label} now."
 
     # Who may come in. A laptop goes by its host name. That is only a label, since anyone can pick any name,
@@ -386,7 +394,7 @@ class Room:
                 why = "its link has no laptop name"
                 reason = "The link has to end with this laptop's name."
             else:
-                laptop = known or Laptop(name + "-2" if name in self.laptops else name, (), called)   # two can have the same name
+                laptop = known or Laptop("guest", name + "-2" if name in self.laptops else name, called=called)   # two can have the same name
                 laptop.addresses, laptop.called = {address}, self.free_name(laptop, laptop.called)
                 self.laptops[laptop.name] = laptop
                 self._record("room", "joined", f"{{}} joined from {address}. The room is now locked to these two laptops.", laptop=laptop)
@@ -501,7 +509,7 @@ class Room:
     def _clear(self, text):
         absent = [laptop.name for laptop in self.laptops.values() if laptop is not self.host and not laptop.here]
         for name in absent:   # its session still counts, so it can take the place again if it is free
-            text += f"{self.laptops.pop(name).label}'s place is free. "
+            text += sentence(f"{self.laptops.pop(name).label}'s place is free. ")
         self._start_over()
         self._record("room", "cleared", text + "Anything still needed has to be posted again.")
 
@@ -767,6 +775,7 @@ class Room:
 # ------------------------------------------------------------ the web server
 
 UNKNOWN_LINK = "That room is closed, or the link is not complete. Ask for a new invitation.\n"
+RUNNING = f"Wavelength {VERSION} is running.\n"
 
 
 class Server(ThreadingHTTPServer):
@@ -822,7 +831,7 @@ class Handler(BaseHTTPRequestHandler):
         door, name, action = self.link()
         room = self.server.room
         if self.path == "/":
-            return self.reply(200, "Wavelength is running.\n")
+            return self.reply(200, RUNNING)
         if not door:
             return self.reply(404, UNKNOWN_LINK)
         if door == "join":
@@ -891,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "error": {"code": -32700, "message": "Send one JSON object"}}, 400)
             try:
                 params = call["params"] if isinstance(call.get("params"), dict) else {}
-                called = str(params.get("called") or "") if call.get("method") == "wavelength/join" else ""
+                called = params.get("called") if call.get("method") == "wavelength/join" else ""
                 return self.agent_call(self.agent_laptop(name, connecting=True, called=called), call, params)
             except Refused as reason:
                 return self.reply_json({"jsonrpc": "2.0", "id": call.get("id"),
@@ -1000,8 +1009,8 @@ class Handler(BaseHTTPRequestHandler):
         headers, session = {}, ""
         if method == "wavelength/join":
             session = room.welcome(laptop, str(params.get("program") or ""))
-            if params.get("called"):
-                room.rename(laptop, str(params["called"]))
+            if params.get("called") is not None:
+                room.rename(laptop, params["called"])
         elif method == "initialize":
             headers["Mcp-Session-Id"] = room.welcome(laptop, str((params.get("clientInfo") or {}).get("name") or "unknown program"))
         if method == "tools/call" or (laptop.program and (method != "wavelength/join" or params.get("program"))):
@@ -1268,7 +1277,7 @@ def serve(args):
         sys.exit(reason)
     name, codes = laptop_name(), {"agent": secrets.token_hex(8), "dev": secrets.token_hex(8)}
     server.codes = dict(codes, join=codes["agent"])
-    server.room = room = Room(name, {wifi_address(), "127.0.0.1"}, max(args.clear_after, 0) * 60, new_file("wavelength-log", "txt"), load_name() or "")
+    server.room = room = Room(name, {wifi_address(), "127.0.0.1"}, max(args.clear_after, 0) * 60, new_file("wavelength-log", "txt"), load_name())
     threading.Thread(target=server.serve_forever, daemon=True).start()
     save_state(dict(codes, base=f"http://127.0.0.1:{port}", name=name, host=name, hosting=True, pid=os.getpid(), sessions={}))
     if sys.platform == "darwin":   # keep this Mac awake while the room is open
@@ -1385,6 +1394,16 @@ def dev(state, action, method="GET", body=None):
     return text.strip()
 
 
+def check_version(state):
+    """A room that was opened before an update still runs the earlier version, and a newer tab can't show that."""
+    if ask(state, "/")[1] != RUNNING:
+        raise Refused("This room and this laptop have different versions of Wavelength. " + (
+            f"For a new room with the latest, run: {ME} host" if state["hosting"] else
+            "If you left out the download at the start of the invitation's command, run it with that. Otherwise ask the other "
+            "developer to paste the message from the README into their agent again. It opens a new room with the latest version, "
+            "and they get a new invitation for you."))
+
+
 # -------------------------------------------------------------- who runs this command
 
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "env", "timeout", "sudo", "nohup", "xargs", "script"}
@@ -1464,12 +1483,12 @@ def hello(state, program=None):
     pid, name = agent_process()
     key = "developer" if program == "" else str(pid)
     if key not in state["sessions"]:
-        answer = call(state, "wavelength/join", {"program": name if program is None else program, "called": load_name() or ""})
+        answer = call(state, "wavelength/join", {"program": name if program is None else program, "called": load_name()})
         if answer["name"] == answer["host"] and not state["hosting"]:
             raise Refused("This laptop opened the room, so it can't join it as well. The other side needs a laptop of its own.")
         if answer["version"] != VERSION:
             print(f"This laptop has Wavelength {VERSION} and the room runs {answer['version']}. If something doesn't work, "
-                  "download the latest on both.\n")
+                  "open a new room with the latest version.\n")
         state.update(name=answer["name"], host=answer["host"], dev=answer["dev"])
         state["sessions"][key] = answer["session"]
         save_state(state)
@@ -1615,10 +1634,9 @@ class Tab:
             called = clean_name(line)
             if word in ("y", "yes", "n", "no") or (line and not called):
                 return self.show(self.fit("This asks for your name. What waits for your y or n comes right after it.") + "\n")
+            self.naming = False
             if called or load_name() is None:   # their agent may have set it in the meantime
                 save_name(called)
-            self.naming = False
-            if called:
                 self.tell("name", called)
             threading.Thread(target=self.follow, daemon=True).start()
         elif self.rejecting:
@@ -1741,6 +1759,11 @@ def host(args):
     state = load_state()
     try:
         is_open = state and state["hosting"] and ask(state, f"/join/{state['agent']}")[0] == 200
+        if is_open and ask(state, "/")[1] != RUNNING:   # this program was updated while the room was open
+            dev(state, "leave", "POST", "")
+            is_open = False
+            print("The room that was open on this laptop ran another version of Wavelength, so it was closed. Its log is kept. "
+                  "The other developer needs the new message below, even if they had joined before.\n")
     except Unreachable:
         is_open = False
     if not is_open:
@@ -1777,6 +1800,7 @@ def join(args):
         state = {"agent": found.group(2), "dev": "", "name": laptop_name(), "host": "", "hosting": False, "sessions": {}}
     if not state["hosting"]:
         state["base"] = f"http://{found.group(1)}"   # the same room can have a new address
+        check_version(state)
         os.makedirs(FOLDER, mode=0o700, exist_ok=True)
         hello(state, program="" if a_person() else None)
         settle_in(state, "You are in the room.")
@@ -1832,6 +1856,10 @@ def name(args):
 
 def watch(args):
     state = current_room()
+    try:
+        check_version(state)
+    except Unreachable:
+        pass   # the tab says so and keeps trying
     if a_person():
         hello(state, program="")
         Tab(state).run()
