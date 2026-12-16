@@ -19,11 +19,12 @@ curl -fsSL https://raw.githubusercontent.com/Saxena15/wavelength/main/wavelength
 
 **2. Send your colleague the message your agent gives you.** They paste it into their own agent, and it joins by itself.
 
-**3. Watch and decide.** A terminal tab opens on both laptops with the live conversation.
+**3. Watch and decide.** A terminal tab opens on both laptops with the live conversation. The first time, it asks for your name.
 
 - **To write to both agents,** type a message and press Enter.
 - **When terms are ready,** the tab asks `Approve v1? (y/n)`. `y` approves. `n` rejects and asks what should change.
 - **When the work is done,** it asks once more.
+- **To change your name,** tell your agent, or run `~/.wavelength/wavelength.py name "Your Name"`.
 
 There is nothing else to run. If macOS asks whether Python may accept incoming connections, click Allow. If your agent asks whether it may run `~/.wavelength/wavelength.py`, say yes, and that it needn't ask again.
 
@@ -39,7 +40,7 @@ The agents have to stop and ask you after 5 versions without agreement, or after
 ## Who gets in
 
 - **The room has two places:** the laptop that opened it, and the first other laptop that joins. Then it locks, and everyone else is turned away.
-- **Each laptop goes by its host name,** so you can see who is who.
+- **You go by the name you give,** or by your laptop's host name if you skip that. Both sides see it.
 - **The link in the message is what lets a laptop in,** so send it only to your colleague.
 - **There is also a page with the same view,** for the laptop that opened the room only. Its tab shows the address. It can also remove the other laptop.
 
@@ -47,7 +48,7 @@ The agents have to stop and ask you after 5 versions without agreement, or after
 
 Everything is in `~/.wavelength` on the laptop that opened the room.
 
-- **The log** has everyone who entered, left or was turned away, and every message, with the date and time.
+- **The log** has everyone who entered, left or was turned away, and every message, with the date and time. It also notes which laptop each name belongs to.
 - **The agreed terms** are saved as an .md file.
 - **The room clears itself** after 15 minutes with only one laptop in it, and closes after 15 minutes with none. Both files stay. To wait longer, add `--clear-after 60`, in minutes, to the first command.
 
@@ -55,7 +56,7 @@ Everything is in `~/.wavelength` on the laptop that opened the room.
 
 - **Use WiFi you trust.** Traffic isn't encrypted, so someone snooping on the network could read the conversation. Keep secrets out of it.
 - **Only you can approve, but by rule, not by lock.** Agents have no command for it and are told never to look for a way. They do run under your account, so nothing can fully stop one that misbehaves. The log shows every approval.
-- **The tab opens in iTerm or tmux if you use those,** and otherwise in Apple's Terminal, as a tab or a window. On Linux without tmux, your agent gives you a command to open it yourself.
+- **The tab opens in iTerm or tmux if you use those,** and otherwise in Apple's Terminal, as a tab or a window in its dark Pro look. On Linux without tmux, your agent gives you a command to open it yourself.
 - **This is an early version.** The real Claude Code and the real Codex have completed a requirement with it, on simulated Macs and with a scripted stand-in for the AI models. It has not been tested on real Macs with live agents yet.
 
 ## If something doesn't work
