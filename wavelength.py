@@ -13,6 +13,7 @@ For agents:
   terms        print the latest terms
 
 For developers:
+  name         choose the name that both sides see for you
   watch        follow the conversation, write to both agents, and approve or reject
   stop         close the room, or leave it
 
@@ -43,10 +44,11 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "4.0"
+VERSION = "4.1"
 SOURCE = "https://raw.githubusercontent.com/Saxena15/wavelength/main/wavelength.py"
 FOLDER = os.environ.get("WAVELENGTH_HOME") or os.path.join(os.path.expanduser("~"), ".wavelength")
 STATE = os.path.join(FOLDER, "room.json")   # the room this laptop is in
+NAME = os.path.join(FOLDER, "name")         # what its developer wants to be called
 PORTS = range(8765, 8786)   # the first free one is used
 
 WAIT_SECONDS = 40   # how long read waits for something new, unless it is asked to wait up to 100
@@ -83,7 +85,7 @@ ME = this_program()
 # ---------------------------------------------------------------- for agents
 
 INSTRUCTIONS = """\
-You share this room with another developer's coding agent. Together you settle one requirement and finish it. Each side goes by its laptop's name. Everything posted here is logged. Both developers follow it live in a terminal tab, where they can write to you, and where they are asked to approve or reject.
+You share this room with another developer's coding agent. Together you settle one requirement and finish it. Each side goes by its developer's name, or by its laptop's name if they gave none. Everything posted here is logged. Both developers follow it live in a terminal tab, where they can write to you, and where they are asked to approve or reject.
 
 1. ASK. Look in your own repo first. Ask only what you can't find there, all in one message. When you answer, name the file it comes from, and say so if you don't know.
 2. PROPOSE. One agent posts the full terms with propose: what will be built, the contract (endpoints, fields, types, errors, one example), who does what, checks anyone can run, and what is not included. To change anything, post the full terms again as a new version.
@@ -104,12 +106,14 @@ COMMANDS
       Your message on the next lines, then END_OF_TEXT on a line of its own. propose and done take their text the same way.
   {ME} terms
       The latest terms again.
+  {ME} name 'Their Name'
+      Changes the name that both sides see for your developer. Only if they ask you to.
 
 If you can run a command in the background and are told when it ends, wait with "{ME} read --wait 3600" that way, so your developer can keep working with you."""
 
 
 def invitation(address, code):
-    return ("Join my Wavelength room and settle a requirement with my agent. Run this and follow what it prints:\n"
+    return ("Join my Wavelength room and settle a requirement with my agent.\nRun this and follow what it prints:\n"
             f"curl -fsSL {SOURCE} --create-dirs -o ~/.wavelength/wavelength.py && "
             f"python3 ~/.wavelength/wavelength.py join http://{address}/join/{code}")
 
@@ -140,6 +144,13 @@ TOOLS = [
 
 # ------------------------------------------------------- showing the log as text
 
+GREEN, RED, BLUE, ORANGE = 28, 196, 32, 166   # these can be read on a black and on a white background
+
+
+def colored(text, shade):
+    return f"\033[1;38;5;{shade}m{text}\033[0m"
+
+
 def title(entry):
     """Who did it, and what it was if it wasn't just a message."""
     return entry["who"] + {"terms": f" proposed v{entry['version']}",
@@ -155,24 +166,35 @@ def plain_lines(text, width):
 
 def for_file(entry):
     text = "\n    ".join(plain_lines(entry["text"], 10000))
-    return f"[{entry['at']}] {text}\n" if entry["who"] == "room" else f"[{entry['at']}] {title(entry)}:\n    {text}\n"
+    if entry["kind"] in ("joined", "entered", "named") and entry["laptop"] not in text:
+        text += f" Laptop: {entry['laptop']}."   # anyone can pick any name, so the log also says which laptop it is
+    return f"[{entry['at']}] {text}\n" if entry["role"] == "room" else f"[{entry['at']}] {title(entry)}:\n    {text}\n"
 
 
-def for_tab(entry, me, width):
+def for_tab(entry, width):
     """One entry as a developer sees it, with what they can type next."""
     clock, lines = entry["at"][11:16], list(plain_lines(entry["text"], width))
-    if entry["who"] == "room":
-        head, shade = f"{clock}  {lines.pop(0)}", 31 if entry["kind"] in ("refused", "paused", "closed") else 32
+    if entry["role"] == "room":
+        shade = RED if entry["kind"] in ("refused", "paused", "closed") else GREEN
+        head, lines = lines[0], [colored(line, shade) for line in lines[1:]]
     else:
-        head, shade = f"{clock}  {title(entry)}", 36 if entry["who"].startswith(f"{me}'s ") else 33
+        head, shade = title(entry), BLUE if entry["side"] == "yours" else ORANGE
     hint = {"terms": f"y approves v{entry['version']}, n rejects it. Anything else you type goes to both agents.",
             "ready": "y approves the finished work, n rejects it. Anything else you type goes to both agents.",
             "paused": "Type what you want them to do."}.get(entry["kind"])
     if entry["kind"] == "agreed" and entry["version"]:
         hint = f"To read the agreed terms again, run: {ME} terms"
     if hint:
-        lines += ["", f"\033[1m{hint}\033[0m"]
-    return "\n".join([f"\033[1;{shade}m{head}\033[0m"] + [f"       {line}".rstrip() for line in lines]) + "\n"
+        lines += ["", *(f"\033[1m{line}\033[0m" for line in textwrap.wrap(hint, width))]
+    return "\n".join([colored(f"{clock}  {head}", shade)] + [f"       {line}".rstrip() for line in lines]) + "\n"
+
+
+def clean_name(text):
+    """A name as it may appear on screen: one line of letters, digits, spaces and . ' - at most 40 characters long."""
+    kinds = [(c, unicodedata.category(c)) for c in text]
+    text = "".join(c if c.isalnum() or kind in ("Mn", "Mc") or c in ".'’-" else "" if kind == "Cf" else " " for c, kind in kinds)
+    name = " ".join(text.split())[:40].strip()
+    return name if any(c.isalpha() for c in name) else ""
 
 
 def new_file(name, ending):
@@ -210,8 +232,9 @@ class Presence:
 class Laptop:
     """One of the two places in the room."""
 
-    def __init__(self, name, addresses):
-        self.name = name
+    def __init__(self, name, addresses, called=""):
+        self.name = name                  # its host name, which tells the laptops apart
+        self.called = called              # what its developer wants to be called, if they said so
         self.addresses = set(addresses)   # the network addresses it comes from
         self.program = None               # the agent that connected from it, such as Claude Code
         self.agent = Presence()
@@ -221,14 +244,24 @@ class Laptop:
     def here(self):
         return self.agent.here or self.developer.here
 
+    @property
+    def label(self):
+        """What people and agents see for this side."""
+        return self.called or self.name
+
+    @property
+    def person(self):
+        return self.called or f"{self.name}'s developer"
+
 
 class Room:
     """Two laptops, everything that happened between them, and the rules about who may do what."""
 
-    def __init__(self, host, addresses, clear_after, log_file=None):
+    def __init__(self, host, addresses, clear_after, log_file=None, called=""):
         self.host = Laptop(host, addresses)   # the laptop this runs on
         self.laptops = {host: self.host}
-        self.sessions = {}               # session -> (laptop name, program), so a laptop can come back after a break
+        self.host.called = self.free_name(self.host, called)
+        self.sessions = {}               # session -> (laptop, program), so a laptop can come back after a break
         self.removed = set()             # addresses that may not come back
         self.turned_away = set()         # (address, name, reason) already logged
         self.log = []                    # everything that happened since the room opened
@@ -237,6 +270,7 @@ class Room:
         self.present, self.present_since = set(), time.monotonic()
         self.closed = False
         self.revision = 0                # goes up on every change, so the page knows to redraw
+        self.renames = 0                 # goes up when a name changes, so the page starts over with the new one
         self.changed = threading.Condition()
         self._start_over()
 
@@ -264,6 +298,12 @@ class Room:
     def other(self, me):
         return next(name for name in self.names if name != me)
 
+    def label(self, name):
+        return self.laptops[name].label if name in self.laptops else name
+
+    def person(self, name):
+        return self.laptops[name].person if name in self.laptops else f"{name}'s developer"
+
     @property
     def open_version(self):
         """The version waiting for approval, or 0."""
@@ -278,24 +318,50 @@ class Room:
         self.revision += 1
         self.changed.notify_all()
 
-    def _record(self, who, kind, text, version=0):
-        """Add to the log, in memory and in the file."""
-        entry = {"id": len(self.log) + 1, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "who": who,
+    def _record(self, role, kind, text, version=0, laptop=None):
+        """Add to the log, in memory and in the file. The role is agent, developer or room.
+
+        In what the room itself says about a laptop, {} stands for its name and {person} for its developer.
+        """
+        entry = {"id": len(self.log) + 1, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "role": role, "laptop": laptop,
                  "kind": kind, "text": text, "version": version}
         self.log.append(entry)
         self._changed()
         if self.log_file:
             try:
-                self.log_file.write(for_file(entry))
+                self.log_file.write(for_file(self.named(entry)))
                 self.log_file.flush()
             except OSError:
                 self.log_file = None   # the disk is full, for example, and the room matters more
         return entry["id"]
 
+    def named(self, entry, viewer=None):
+        """An entry with the names that everyone goes by now, the way a laptop's agent or developer sees it."""
+        laptop, role, text = entry["laptop"], entry["role"], entry["text"]
+        if role == "room" and laptop:
+            text = text.replace("{}", laptop.label).replace("{person}", laptop.person)
+        who = {"room": "room", "agent": laptop and f"{laptop.label}'s agent", "developer": laptop and laptop.person}[role]
+        side = "room" if role == "room" else "yours" if laptop is viewer else "theirs"
+        return dict(entry, who=who, side=side, text=text, laptop=laptop.name if laptop else "")
+
+    def free_name(self, laptop, wanted):
+        """The name a developer wants, made different from the other one's if need be."""
+        name, taken = clean_name(wanted), ["room"] + [other.label.lower() for other in self.laptops.values() if other is not laptop]
+        return f"{name} 2" if name.lower() in taken else name
+
+    def rename(self, laptop, wanted):
+        with self.changed:
+            name = self.free_name(laptop, wanted)
+            if name != laptop.called:
+                laptop.called = name
+                self.renames += 1
+                self._record("room", "named", f"The {'host' if laptop is self.host else 'guest'} goes by {laptop.label} now.", laptop=laptop)
+            return f"Both sides see you as {laptop.label} now."
+
     # Who may come in. A laptop goes by its host name. That is only a label, since anyone can pick any name,
     # so once a laptop is in, it is recognised by its network address or by the session it was given.
 
-    def admit(self, name, address, session="", connecting=False):
+    def admit(self, name, address, session="", connecting=False, called=""):
         """The laptop a request comes from. There are two places, and the room locks when both are taken.
 
         A laptop takes its place when its agent or its developer connects. Opening a link in a browser never does that.
@@ -304,12 +370,12 @@ class Room:
             for laptop in self.laptops.values():
                 if address in laptop.addresses:
                     return laptop
-            known = self.sessions.get(session, ("",))[0]
+            known = self.sessions.get(session, (None,))[0]
             if address in self.removed:
                 why, reason = "it was removed earlier", "This laptop was removed from the room."
-            elif known in self.laptops:   # the same laptop, with a new network address
-                self.laptops[known].addresses.add(address)
-                return self.laptops[known]
+            elif known and self.still_in(known):   # the same laptop, with a new network address
+                known.addresses.add(address)
+                return known
             elif len(self.laptops) == 2:
                 why = "the room is locked"
                 reason = "This room is locked, because two laptops have already joined."
@@ -318,15 +384,14 @@ class Room:
                 reason = "This laptop has not joined the room yet. Run the command from the invitation first."
             elif not LAPTOP_NAME.fullmatch(name):
                 why = "its link has no laptop name"
-                reason = "The link has to end with this laptop's name, for example /Sams-MacBook-Air"
+                reason = "The link has to end with this laptop's name."
             else:
-                name = known or name
-                if name in self.laptops:
-                    name += "-2"   # both laptops have the same name
-                self.laptops[name] = Laptop(name, {address})
-                self._record("room", "joined", f"{name} joined from {address}. The room is now locked to these two laptops.")
-                return self.laptops[name]
-            shown = name if LAPTOP_NAME.fullmatch(name) else "unknown name"
+                laptop = known or Laptop(name + "-2" if name in self.laptops else name, (), called)   # two can have the same name
+                laptop.addresses, laptop.called = {address}, self.free_name(laptop, laptop.called)
+                self.laptops[laptop.name] = laptop
+                self._record("room", "joined", f"{{}} joined from {address}. The room is now locked to these two laptops.", laptop=laptop)
+                return laptop
+            shown = name if LAPTOP_NAME.fullmatch(name) and name != "page" else "unknown name"
             if (address, shown, why) not in self.turned_away:
                 self.turned_away.add((address, shown, why))
                 self._record("room", "refused", f"Turned away {shown} ({address}), because {why}.")
@@ -337,32 +402,34 @@ class Room:
         with self.changed:
             session = secrets.token_hex(8)
             program = re.sub(r"[^\w.@/ -]", "", program)[:40]   # it ends up in the log
-            self.sessions[session] = laptop.name, program
+            self.sessions[session] = laptop, program
             laptop.program = program or laptop.program
             return session
 
     def _free_place(self, name):
-        self.sessions = {s: owner for s, owner in self.sessions.items() if owner[0] != name}
-        return self.laptops.pop(name)
+        laptop = self.laptops.pop(name)
+        self.sessions = {s: owner for s, owner in self.sessions.items() if owner[0] is not laptop}
+        return laptop
 
     def remove(self, name):
         with self.changed:
             if name == self.host.name or name not in self.laptops:
                 raise Refused("That laptop is not in the room.")
-            self.removed |= self._free_place(name).addresses
+            laptop = self._free_place(name)
+            self.removed |= laptop.addresses
             self.agreed = self.settled = 0
             self.done, self.done_approved = [], []
             for version in self.versions:
                 version["approved"] = []
-            self._record("room", "removed", f"{name} was removed, so one place is free. Earlier approvals no longer count.")
+            self._record("room", "removed", "{} was removed, so one place is free. Earlier approvals no longer count.", laptop=laptop)
             return "Removed."
 
     def leave(self, laptop):
         with self.changed:
             if laptop is self.host:
-                return self.close(f"it was closed on {laptop.name}")
+                return self.close(f"it was closed on {laptop.label}'s side")
             self._free_place(laptop.name)
-            self._record("room", "left", f"{laptop.name} left, so one place is free.")
+            self._record("room", "left", "{} left, so one place is free.", laptop=laptop)
             return "You left the room."
 
     def close(self, why):
@@ -411,11 +478,11 @@ class Room:
             now = time.monotonic()
             for laptop in list(self.laptops.values()):
                 if laptop.agent.changed(now):
-                    self._record("room", "entered" if laptop.agent.here else "left", f"{laptop.name}'s agent "
-                                 + (f"entered ({laptop.program})." if laptop.agent.here else "left."))
+                    self._record("room", "entered" if laptop.agent.here else "left", "{}'s agent "
+                                 + (f"entered ({laptop.program})." if laptop.agent.here else "left."), laptop=laptop)
                 if laptop.developer.changed(now):
-                    self._record("room", "watch", f"{laptop.name}'s developer "
-                                 + ("is watching." if laptop.developer.here else "stopped watching."))
+                    self._record("room", "watch", "{person} "
+                                 + ("is watching." if laptop.developer.here else "stopped watching."), laptop=laptop)
             present = {laptop.name for laptop in self.laptops.values() if laptop.here}
             if present != self.present or len(present) == 2:
                 self.present, self.present_since = present, now
@@ -424,18 +491,17 @@ class Room:
                 if not present:
                     self.close(f"nobody was here for {minutes}")
                 elif self._worth_clearing():
-                    self._clear(f"Room cleared, because only {present.pop()} was here for {minutes}. ")
+                    self._clear(f"Room cleared, because only {self.label(present.pop())} was here for {minutes}. ")
                     self.present = {laptop.name for laptop in self.laptops.values() if laptop.here}
 
     def _worth_clearing(self):
         absent = any(not laptop.here for laptop in self.laptops.values() if laptop is not self.host)
-        return absent or bool(self.versions) or any(e["who"] != "room" for e in self.log[self.start:])
+        return absent or bool(self.versions) or any(e["role"] != "room" for e in self.log[self.start:])
 
     def _clear(self, text):
         absent = [laptop.name for laptop in self.laptops.values() if laptop is not self.host and not laptop.here]
-        for name in absent:
-            del self.laptops[name]   # its session still counts, so it can take the place again if it is free
-            text += f"{name}'s place is free. "
+        for name in absent:   # its session still counts, so it can take the place again if it is free
+            text += f"{self.laptops.pop(name).label}'s place is free. "
         self._start_over()
         self._record("room", "cleared", text + "Anything still needed has to be posted again.")
 
@@ -458,7 +524,7 @@ class Room:
         with self.changed:
             self._check_limits()
             self.posts += 1
-            return self._record(f"{me}'s agent", "message", text)
+            return self._record("agent", "message", text, laptop=self.laptops[me])
 
     def propose(self, me, terms):
         with self.changed:
@@ -466,7 +532,7 @@ class Room:
             self.posts += 1
             self.proposals += 1
             self.versions.append({"by": me, "text": terms, "approved": []})
-            return self._record(f"{me}'s agent", "terms", terms, len(self.versions))
+            return self._record("agent", "terms", terms, len(self.versions), self.laptops[me])
 
     def report_done(self, me, proof):
         with self.changed:
@@ -479,7 +545,7 @@ class Room:
             self.done_approved = []   # changed work needs a fresh look
             if len(self.done) == 2:
                 self.sent_back = ""
-            posted = self._record(f"{me}'s agent", "done", proof)
+            posted = self._record("agent", "done", proof, laptop=self.laptops[me])
             if len(self.done) == 2:
                 self._record("room", "ready", "Both agents say their part is done. Check the work, then approve it.")
             return posted
@@ -499,22 +565,24 @@ class Room:
 
     def news(self, laptop, session, just_posted=0):
         """Everything this agent session hasn't seen yet, then where things stand."""
-        me, who = laptop.name, (laptop.name, session)
+        who = laptop.name, session
         with self.changed:
             if not self.still_in(laptop):
                 raise Refused("This laptop is no longer in the room.")
             new = [e for e in self._unread(who) if e["id"] != just_posted]
             self.read_to[who] = len(self.log)
             shown = []
-            for e in new:
-                own = " (your own side)" if e["who"] in (f"{me}'s agent", f"{me}'s developer") else ""
+            for e in (self.named(e, laptop) for e in new):
+                whose = {("agent", "yours"): " (your own side)", ("developer", "yours"): " (your own developer)",
+                         ("developer", "theirs"): " (the other developer)"}.get((e["role"], e["side"]), "")
                 # Every quoted line gets a ">" so a message can't pass itself off as STATUS.
-                shown.append(f"#{e['id']} {e['at'][11:16]} {title(e)}{own}:\n"
+                shown.append(f"#{e['id']} {e['at'][11:16]} {title(e)}{whose}:\n"
                              + textwrap.indent(e["text"], "> ", lambda line: True))
             return "\n\n".join((shown or (["Nothing new yet."] if not just_posted else [])) + [self._status(laptop)])
 
     def _status(self, laptop):
         me, other, v = laptop.name, self.other(laptop.name), self.open_version
+        their_name = self.label(other)
         tab = "" if laptop.developer.here else " Their tab is closed right now, so open it for them with watch."
         explain = ("tell your developer what they get, what they have to do and what they asked for that was left out. "
                    f"Then ask them to check v{v} and answer y or n in their Wavelength tab.{tab}")
@@ -523,12 +591,12 @@ class Room:
             return "STATUS: the room is closed.\nNEXT: Tell your developer."
         if v:
             terms = self.versions[v - 1]
-            waiting = " and ".join(n for n in self.names if n not in terms["approved"])
+            waiting = " and ".join("your developer" if n == me else self.label(n) for n in self.names if n not in terms["approved"])
             status = f"v{v} is on the table and not agreed yet. Still to approve it: {waiting}."
             if self.agreed:
                 status += f" Until then, v{self.agreed} still stands."
             if me in terms["approved"]:
-                step = f"Your developer has approved v{v}. Wait for {other} with read."
+                step = f"Your developer has approved v{v}. Wait for {their_name} with read."
             elif terms["by"] == me:
                 step = f"Wait for the other side with read. Once they have no more changes, {explain}"
             else:
@@ -540,9 +608,9 @@ class Room:
         elif self.agreed:
             status = f"v{self.agreed} is agreed. Both developers approved it."
             if rejected:
-                status = f"v{len(self.versions)} was rejected by {rejected}'s developer, so v{self.agreed} still stands."
+                status = f"v{len(self.versions)} was rejected by {self.person(rejected)}, so v{self.agreed} still stands."
             if self.sent_back:
-                status += f" The finished work was rejected by {self.sent_back}'s developer."
+                status += f" The finished work was rejected by {self.person(self.sent_back)}."
             if self.sent_back and me not in self.done:
                 step = "Fix what they pointed out if it is in your part, check your part again, then report it with done."
             elif me not in self.done:
@@ -550,13 +618,13 @@ class Room:
             elif other not in self.done:
                 step = "Your part is reported done. Wait for the other part with read."
             elif me in self.done_approved:
-                step = f"Your developer has approved the finished work. Wait for {other} with read."
+                step = f"Your developer has approved the finished work. Wait for {their_name} with read."
             else:
                 step = ("Both parts are reported done. Check the other part against the terms and say what you found "
                         "with send. If your own part needs a fix, fix it and report it with done again. Then ask "
                         f"your developer to check the finished work and answer y or n in their Wavelength tab.{tab}")
         elif rejected:
-            status = f"v{len(self.versions)} was rejected by {rejected}'s developer. Nothing is agreed."
+            status = f"v{len(self.versions)} was rejected by {self.person(rejected)}. Nothing is agreed."
             step = "Find out what has to change, then post the full terms again as a new version with propose."
         elif len(self.laptops) < 2:
             status = "nothing is proposed yet."
@@ -580,7 +648,7 @@ class Room:
             if not text:
                 raise Refused("There is nothing to send.")
             self._stepped_in()
-            self._record(f"{me}'s developer", "message", text)
+            self._record("developer", "message", text, laptop=self.laptops[me])
             return "Sent to both agents."
 
     def question(self, me):
@@ -611,7 +679,7 @@ class Room:
             return
         terms["approved"].append(me)
         self._stepped_in()
-        self._record(f"{me}'s developer", "approval", f"Approved v{version}.", version)
+        self._record("developer", "approval", f"Approved v{version}.", version, self.laptops[me])
         if len(terms["approved"]) == 2:
             self.agreed = self.settled = version
             self.done, self.done_approved = [], []
@@ -629,7 +697,7 @@ class Room:
             return
         self.done_approved.append(me)
         self._stepped_in()
-        self._record(f"{me}'s developer", "approval", "Approved the finished work.")
+        self._record("developer", "approval", "Approved the finished work.", laptop=self.laptops[me])
         if self.finished:
             self.settled = len(self.versions)
             self._record("room", "agreed", "Both developers approved the finished work. This requirement is complete.")
@@ -646,19 +714,19 @@ class Room:
             else:
                 raise Refused(f"{what} is not on the table. " + (f"Read v{self.open_version} first." if self.open_version else ""))
             self._stepped_in()
-            self._record(f"{me}'s developer", "rejection", f"Rejected {thing}. {reason}".strip())
+            self._record("developer", "rejection", f"Rejected {thing}. {reason}".strip(), laptop=self.laptops[me])
             return f"You rejected {thing}. The agents will work on it."
 
     def latest_terms(self, agreed_only=False):
         v = self.agreed if agreed_only else self.open_version or self.agreed
         if not v:
             raise Refused("There are no terms yet.")
-        heading = (f"# Agreed terms, v{v}\n\nApproved on {self.names[0]} and {self.names[1]}." if v == self.agreed
+        heading = (f"# Agreed terms, v{v}\n\nApproved by {' and '.join(map(self.person, self.names))}." if v == self.agreed
                    else f"# Proposed terms, v{v}\n\nNot agreed yet.")
         return f"{heading}\n\n{self.versions[v - 1]['text'].strip()}\n"
 
     def _headline(self, me):
-        other, v = self.other(me), self.open_version
+        other, v = self.label(self.other(me)), self.open_version
         if self.paused:
             return "The agents have gone back and forth enough. Tell them what you want, and they will continue."
         if v:
@@ -675,7 +743,7 @@ class Room:
             return f"You both approved v{self.agreed}. The agents can build it now."
         if len(self.laptops) < 2:
             return "Waiting for the other laptop to join."
-        talked = any(e["who"].endswith("'s agent") for e in self.log[self.start:])
+        talked = any(e["role"] == "agent" for e in self.log[self.start:])
         return "The agents are talking. No terms yet." if talked else "Waiting for the agents to start talking."
 
     def page_state(self, after, revision, seconds):
@@ -688,11 +756,12 @@ class Room:
             if self.clear_after and len(self.present) < 2 and self._worth_clearing():
                 left = self.clear_after - (time.monotonic() - self.present_since)
                 clears_at = time.strftime("%H:%M", time.localtime(time.time() + left))
-            return {"you": me, "other": self.other(me), "headline": self._headline(me), "clears_at": clears_at,
-                    "laptops": [{"name": laptop.name, "program": laptop.program, "agent": laptop.agent.here,
+            return {"other": self.other(me), "other_name": self.label(self.other(me)), "headline": self._headline(me),
+                    "clears_at": clears_at, "renames": self.renames,
+                    "laptops": [{"name": laptop.label, "program": laptop.program, "agent": laptop.agent.here,
                                  "developer": laptop.developer.here} for laptop in self.laptops.values()],
                     "ask": self.question(me), "agreed": self.agreed, "revision": self.revision,
-                    "log": self.log[after:], "last": len(self.log)}
+                    "log": [self.named(e, self.host) for e in self.log[after:]], "last": len(self.log)}
 
 
 # ------------------------------------------------------------ the web server
@@ -757,7 +826,7 @@ class Handler(BaseHTTPRequestHandler):
         if not door:
             return self.reply(404, UNKNOWN_LINK)
         if door == "join":
-            return self.reply(200, f"This is an invitation to the Wavelength room on {room.host.name}. Paste this into your "
+            return self.reply(200, f"This is an invitation to a Wavelength room with {room.host.label}. Paste this into your "
                               f"coding agent:\n\n{invitation(f'{wifi_address()}:{self.server.server_port}', self.server.codes['join'])}\n")
         try:
             if door == "agent":
@@ -775,8 +844,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused("This page is only for the laptop that opened the room. On this one, use the Wavelength tab "
                               "in the terminal.")
             if not action:
-                if name != laptop.name:
-                    return self.reply(302, headers={"Location": f"/dev/{self.server.codes['dev']}/{laptop.name}"})
+                if name != "page":
+                    return self.reply(302, headers={"Location": f"/dev/{self.server.codes['dev']}/page"})
                 return self.reply(200, PAGE, "text/html; charset=utf-8", {
                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
                                                "script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'"})
@@ -788,7 +857,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, room.latest_terms(agreed_only=True), "text/markdown; charset=utf-8",
                                   {"Content-Disposition": 'attachment; filename="agreed-terms.md"'})
             if action == "log.txt":
-                return self.reply(200, "".join(for_file(e) for e in list(room.log)), headers={
+                return self.reply(200, "".join(for_file(room.named(e)) for e in list(room.log)), headers={
                     "Content-Disposition": 'attachment; filename="wavelength-log.txt"'})
         except Refused as reason:
             return self.reply(405 if door == "agent" else 403, f"{reason}\n")
@@ -821,7 +890,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_json({"jsonrpc": "2.0", "id": None,
                                         "error": {"code": -32700, "message": "Send one JSON object"}}, 400)
             try:
-                return self.agent_call(self.agent_laptop(name, connecting=True), call)
+                params = call["params"] if isinstance(call.get("params"), dict) else {}
+                called = str(params.get("called") or "") if call.get("method") == "wavelength/join" else ""
+                return self.agent_call(self.agent_laptop(name, connecting=True, called=called), call, params)
             except Refused as reason:
                 return self.reply_json({"jsonrpc": "2.0", "id": call.get("id"),
                                         "error": {"code": -32000, "message": str(reason)}})
@@ -835,6 +906,8 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "reject":
                 what, _, reason = text.partition(" ")
                 answer = room.reject(laptop.name, what, reason.strip())
+            elif action == "name":
+                answer = room.rename(laptop, text)
             elif action == "leave":
                 answer = room.leave(laptop)
             elif action == "remove" and laptop is room.host:
@@ -856,9 +929,9 @@ class Handler(BaseHTTPRequestHandler):
         return (site.netloc == self.headers.get("Host")
                 and bool(re.fullmatch(r"[0-9.]+|localhost|.+\.local", site.hostname or "")))
 
-    def agent_laptop(self, name, connecting):
+    def agent_laptop(self, name, connecting, called=""):
         """The laptop an agent's request comes from."""
-        laptop = self.server.room.admit(name, self.client_address[0], self.session, connecting)
+        laptop = self.server.room.admit(name, self.client_address[0], self.session, connecting, called)
         laptop.program = self.server.room.sessions.get(self.session, ("", ""))[1] or laptop.program
         return laptop
 
@@ -896,14 +969,14 @@ class Handler(BaseHTTPRequestHandler):
         room, after, asked = self.server.room, self.number("after"), None
         seen = after if 0 <= after <= len(room.log) else room.start
         self.start_line("application/x-ndjson")
-        self.wfile.write(json.dumps({"host": room.host.name, "you": laptop.name, "other": room.other(laptop.name)}).encode() + b"\n")
+        self.wfile.write(json.dumps({"you": laptop.label, "other": room.label(room.other(laptop.name))}).encode() + b"\n")
         with room.line(laptop.developer):
             while room.still_in(laptop) and not self.caller_gone():
                 with room.changed:
                     if len(room.log) == seen and not room.closed:
                         room.changed.wait(5)
                     new, seen, closed, ask = room.log[seen:], len(room.log), room.closed, room.question(laptop.name)
-                shown = [e for e in new if laptop is room.host or e["kind"] not in HOST_ONLY]
+                shown = [room.named(e, laptop) for e in new if laptop is room.host or e["kind"] not in HOST_ONLY]
                 if ask != asked:
                     shown, asked = shown + [{"ask": ask}], ask
                 self.wfile.write("".join(json.dumps(e) + "\n" for e in shown).encode() or b"\n")   # or a sign of life
@@ -922,11 +995,13 @@ class Handler(BaseHTTPRequestHandler):
     # Agents talk to the room over MCP, the standard way coding agents use outside tools. The commands of this
     # program use the same door, and any agent that can't run commands can be pointed at it directly.
 
-    def agent_call(self, laptop, call):
-        room, method, params = self.server.room, call.get("method"), call.get("params") or {}
+    def agent_call(self, laptop, call, params):
+        room, method = self.server.room, call.get("method")
         headers, session = {}, ""
         if method == "wavelength/join":
             session = room.welcome(laptop, str(params.get("program") or ""))
+            if params.get("called"):
+                room.rename(laptop, str(params["called"]))
         elif method == "initialize":
             headers["Mcp-Session-Id"] = room.welcome(laptop, str((params.get("clientInfo") or {}).get("name") or "unknown program"))
         if method == "tools/call" or (laptop.program and (method != "wavelength/join" or params.get("program"))):
@@ -1043,9 +1118,9 @@ PAGE = """<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 const base = location.pathname.replace(/\\/$/, "");
-const people = ["joined", "entered", "left", "watch", "refused", "removed", "cleared", "closed"];
+const people = ["joined", "named", "entered", "left", "watch", "refused", "removed", "cleared", "closed"];
 const alarming = ["refused", "removed", "paused", "closed"];
-let after = 0, revision = -1, other = "", ask = "", askedAt = 0, rejecting = "";
+let after = 0, revision = -1, renames = 0, other = "", otherName = "", ask = "", askedAt = 0, rejecting = "";
 
 function make(text, cls) {
   const e = document.createElement("div");
@@ -1066,10 +1141,10 @@ async function act(action, text) {
   } catch { alert("Can't reach the room right now."); }
 }
 
-function entry(e, me) {
-  const room = e.who === "room", box = make("", "entry " + (people.includes(e.kind) ? "people" : "said"));
+function entry(e) {
+  const room = e.side === "room", box = make("", "entry " + (people.includes(e.kind) ? "people" : "said"));
   const title = room ? e.text : e.who + ({ terms: " proposed v" + e.version, done: " reported its part done" }[e.kind] || "");
-  const shade = room ? (alarming.includes(e.kind) ? "stop" : "room") : e.who.startsWith(me + "'s ") ? "mine" : "theirs";
+  const shade = room ? (alarming.includes(e.kind) ? "stop" : "room") : e.side === "yours" ? "mine" : "theirs";
   box.title = e.at;
   box.append(make(e.at.slice(11, 16) + "  " + title, "head " + shade));
   if (!room) box.append(make(e.text, "text"));
@@ -1088,17 +1163,21 @@ function prompt() {
 }
 
 function draw(s) {
-  after = s.last; revision = s.revision; other = s.other;
+  if (s.renames !== renames) {   // someone has another name now, so start over with that one
+    renames = s.renames;
+    if (after) { after = 0; revision = -1; $("log").replaceChildren(); return; }
+  }
+  after = s.last; revision = s.revision; other = s.other; otherName = s.other_name;
   if (s.ask !== ask) { ask = s.ask; askedAt = Date.now(); rejecting = ""; }
   document.title = (ask ? "(!) " : "") + "Wavelength";
   $("headline").textContent = s.headline;
   $("laptops").textContent = s.laptops.map(whereabouts).join(" | ")
     + (s.clears_at ? " | The room clears itself at " + s.clears_at + " unless two laptops are here." : "");
   $("remove").hidden = s.laptops.length < 2;
-  $("remove").textContent = "remove " + other;
+  $("remove").textContent = "remove " + otherName;
   $("save-terms").hidden = !s.agreed;
   const log = $("log"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  log.append(...s.log.map(e => entry(e, s.you)));
+  log.append(...s.log.map(entry));
   if (atEnd) log.scrollTop = log.scrollHeight;
   prompt();
 }
@@ -1128,7 +1207,7 @@ $("no").onclick = () => typed("n");
 $("save-log").href = base + "/log.txt";
 $("save-terms").href = base + "/agreed-terms.md";
 $("remove").onclick = () => {
-  if (confirm("Remove " + other + "? Earlier approvals stop counting, and another laptop can join.")) act("remove", other);
+  if (confirm("Remove " + otherName + "? Earlier approvals stop counting, and another laptop can join.")) act("remove", other);
 };
 for (const b of document.querySelectorAll("[data-show]")) b.onclick = () => {
   $("log").className = b.dataset.show;
@@ -1189,7 +1268,7 @@ def serve(args):
         sys.exit(reason)
     name, codes = laptop_name(), {"agent": secrets.token_hex(8), "dev": secrets.token_hex(8)}
     server.codes = dict(codes, join=codes["agent"])
-    server.room = room = Room(name, {wifi_address(), "127.0.0.1"}, max(args.clear_after, 0) * 60, new_file("wavelength-log", "txt"))
+    server.room = room = Room(name, {wifi_address(), "127.0.0.1"}, max(args.clear_after, 0) * 60, new_file("wavelength-log", "txt"), load_name() or "")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     save_state(dict(codes, base=f"http://127.0.0.1:{port}", name=name, host=name, hosting=True, pid=os.getpid(), sessions={}))
     if sys.platform == "darwin":   # keep this Mac awake while the room is open
@@ -1220,6 +1299,21 @@ def save_state(state):
     with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         json.dump(state, f)
     os.replace(draft, STATE)
+
+
+def load_name():
+    """What this developer wants to be called. Empty if they go by their laptop's name, None if nobody has asked them yet."""
+    try:
+        with open(NAME, encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return None
+
+
+def save_name(name):
+    os.makedirs(FOLDER, mode=0o700, exist_ok=True)
+    with open(NAME, "w", encoding="utf-8") as f:
+        f.write(f"{name}\n")
 
 
 def current_room():
@@ -1370,7 +1464,7 @@ def hello(state, program=None):
     pid, name = agent_process()
     key = "developer" if program == "" else str(pid)
     if key not in state["sessions"]:
-        answer = call(state, "wavelength/join", {"program": name if program is None else program})
+        answer = call(state, "wavelength/join", {"program": name if program is None else program, "called": load_name() or ""})
         if answer["name"] == answer["host"] and not state["hosting"]:
             raise Refused("This laptop opened the room, so it can't join it as well. The other side needs a laptop of its own.")
         if answer["version"] != VERSION:
@@ -1404,7 +1498,7 @@ def open_tab():
     elif sys.platform == "darwin":
         script = os.path.join(FOLDER, "watch.command")
         with open(script, "w", encoding="utf-8") as f:
-            f.write(f"#!/bin/sh\nunset {' '.join(AGENTS)}\n" + " ".join(map(shlex.quote, ["exec", *run])) + "\n")
+            f.write(f"#!/bin/sh\nunset {' '.join(AGENTS)}\n{DARK}" + " ".join(map(shlex.quote, ["exec", *run])) + "\n")
         os.chmod(script, 0o700)
         quoted = shlex.quote(script).replace("\\", "\\\\").replace('"', '\\"')
         in_iterm = f'tell application "iTerm2" to tell current window to create tab with default profile command "{quoted}"'
@@ -1421,6 +1515,13 @@ def open_tab():
     return False
 
 
+DARK = """\
+if [ "$TERM_PROGRAM" = Apple_Terminal ]; then
+  osascript -e 'tell application "Terminal"' -e "if tty of selected tab of front window is \\"$(tty)\\" then" \\
+    -e 'set current settings of selected tab of front window to settings set "Pro"' -e 'end if' -e 'end tell' >/dev/null 2>&1
+fi
+"""   # for the new tab only, so it looks like a terminal even where Terminal is white by default
+
 KEY = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|\x1b[^\[O]|[^\x1b]", re.S)   # one key, with all that it sends
 
 
@@ -1432,21 +1533,24 @@ class Tab:
         self.text = ""                             # what the developer is typing
         self.asked, self.asked_at = "", 0.0        # what waits for their y or n: a version, the finished work or nothing
         self.rejecting = ""                        # what they said n to, until they have said why
+        self.naming = load_name() is None          # they are asked for their name once, before anything else
         self.writing = threading.RLock()
         self.terminal = termios.tcgetattr(sys.stdin)
 
     def draw(self):
         """The line at the bottom. It never takes more than one row, so it can always be drawn again."""
-        thing = "the finished work" if self.asked == "done" else self.asked
-        prompt = ("What should change? (Enter to skip) > " if self.rejecting else f"Approve {thing}? (y/n) > " if thing else "> ")
-        shown, left = "", shutil.get_terminal_size().columns - len(prompt) - 1
-        for c in reversed(self.text):
-            left -= 2 if unicodedata.east_asian_width(c) in "WF" else 1
-            if left < 0:
-                break
-            shown = ("⏎" if c == "\n" else c) + shown
-        with self.writing:
-            sys.stdout.write(f"\r\033[K\033[1;{33 if thing else 39}m{prompt}\033[0m{shown}")
+        with self.writing:   # an update can arrive at any moment, so nobody else may change anything in between
+            thing = "the finished work" if self.asked == "done" else self.asked
+            question = ("Your name? (Enter to skip)" if self.naming else "What should change? (Enter to skip)" if self.rejecting else
+                        f"Approve {thing}? (y/n)" if thing else "")
+            prompt = f"\033[1;7m{question}\033[0m > " if question else "> "   # 7 swaps the colours of text and background
+            shown, left = "", shutil.get_terminal_size().columns - len(question) - 4
+            for c in reversed(self.text):
+                left -= 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                if left < 0:
+                    break
+                shown = ("⏎" if c == "\n" else c) + shown
+            sys.stdout.write(f"\r\033[K{prompt}{shown}")
             sys.stdout.flush()
 
     def show(self, text):
@@ -1455,10 +1559,17 @@ class Tab:
             sys.stdout.write(f"\r\033[K{text}\n")
             self.draw()
 
+    def fit(self, text):
+        """The text in lines that fit in the tab, so it isn't broken in the middle of a word."""
+        return "\n".join(textwrap.wrap(text, max(shutil.get_terminal_size().columns - 1, 20), break_long_words=False, break_on_hyphens=False))
+
     def run(self):
         tty.setcbreak(sys.stdin)
         sys.stdout.write("\033]0;Wavelength\007\033[?2004h")   # the name on the tab, and pasted text in one piece
-        threading.Thread(target=self.follow, daemon=True).start()
+        if self.naming:
+            self.show(f"{colored('WAVELENGTH', GREEN)}\n" + self.fit("What should both sides call you? Your real name is best. It is "
+                      "asked only once. Without a name, they see your laptop's name.") + "\n")
+        threading.Thread(target=self.follow, args=(self.naming,), daemon=True).start()
         try:
             for line in self.lines():
                 self.typed(line.strip())
@@ -1498,16 +1609,28 @@ class Tab:
     def typed(self, line):
         """y or n when something waits for an answer. Everything else is a message to both agents."""
         word = line.lower().strip(" .!")
-        if self.rejecting:
+        with self.writing:   # an answer counts for the version that was on screen, not for one that arrives meanwhile
+            asked, just_arrived = self.asked, time.monotonic() - self.asked_at < 2
+        if self.naming:
+            called = clean_name(line)
+            if word in ("y", "yes", "n", "no") or (line and not called):
+                return self.show(self.fit("This asks for your name. What waits for your y or n comes right after it.") + "\n")
+            if called or load_name() is None:   # their agent may have set it in the meantime
+                save_name(called)
+            self.naming = False
+            if called:
+                self.tell("name", called)
+            threading.Thread(target=self.follow, daemon=True).start()
+        elif self.rejecting:
             what, self.rejecting = self.rejecting, ""
             self.tell("reject", f"{what} {line}")
-        elif self.asked and word in ("y", "yes", "approve"):
-            if time.monotonic() - self.asked_at < 2:
-                self.show("That has only just arrived. Read it first, then answer y or n.\n")
+        elif asked and word in ("y", "yes", "approve"):
+            if just_arrived:
+                self.show(self.fit("That has only just arrived. Read it first, then answer y or n.") + "\n")
             else:
-                self.tell("approve", self.asked)
-        elif self.asked and word in ("n", "no", "reject"):
-            self.rejecting = self.asked
+                self.tell("approve", asked)
+        elif asked and word in ("n", "no", "reject"):
+            self.rejecting = asked
         elif word in ("approve", "reject"):
             self.show("Nothing is waiting for your answer right now.\n")
         elif line:
@@ -1519,10 +1642,13 @@ class Tab:
             if action != "say":   # a message comes back as part of the conversation
                 self.show(f"\033[1m{answer}\033[0m\n")
         except (Refused, Unreachable) as problem:
-            self.show(f"{problem}\n")
+            self.show(self.fit(str(problem)) + "\n")
 
-    def follow(self):
-        """Show everything that happens in the room, and reconnect after a break."""
+    def follow(self, only_be_here=False):
+        """Show everything that happens in the room, and reconnect after a break.
+
+        While the developer is asked for their name, it shows nothing, but the room knows that they are here.
+        """
         place, lost = urlsplit(self.state["base"]), False
         while True:
             line = http.client.HTTPConnection(place.hostname, place.port, timeout=12)
@@ -1537,9 +1663,11 @@ class Tab:
                     lost = self.show("Connected again.\n")
                 while True:
                     raw = answer.readline()
+                    if only_be_here and not self.naming:
+                        return
                     if not raw:
                         break
-                    if raw.strip():
+                    if raw.strip() and not only_be_here:
                         self.receive(json.loads(raw))
             except ConnectionRefusedError:
                 self.close("The room is closed.")
@@ -1564,21 +1692,21 @@ class Tab:
                 self.draw()
         elif "who" in thing:
             self.last = thing["id"]
-            self.show(for_tab(thing, self.state["name"], min(max(shutil.get_terminal_size().columns - 8, 40), 110)))
+            self.show(for_tab(thing, min(max(shutil.get_terminal_size().columns - 8, 40), 110)))
         elif not self.introduced:
             self.introduced = True
-            self.show(f"\033[1;32mWAVELENGTH\033[0m  {thing['you']}, in a room with {thing['other']}\n"
-                      "Type a message to both agents and press Enter. Ctrl+C closes this tab, not the room.")
+            self.show(f"{colored('WAVELENGTH', GREEN)}  {thing['you']}, in a room with {thing['other']}\n"
+                      "Type a message and press Enter to write to both agents.\nCtrl+C closes this tab, not the room.")
             if self.state["hosting"]:
-                self.show(f"The same on a page, with the full log: {self.state['base']}/dev/{self.state['dev']}/{self.state['name']}")
+                self.show(f"The same on a page, with the full log:\n{self.state['base']}/dev/{self.state['dev']}/page")
                 if thing["other"] == NOT_HERE_YET:
-                    self.show("\n\033[1mSend this to the other developer, to paste into their coding agent:\033[0m\n\n"
+                    self.show("\n\033[1mSend this to the other developer, for their coding agent:\033[0m\n\n"
                               + invitation(f"{wifi_address()}:{urlsplit(self.state['base']).port}", self.state["agent"]))
             self.show("")
 
     def close(self, text):
         with self.writing:
-            sys.stdout.write(f"\r\033[K{text}\n\033[?2004l")
+            sys.stdout.write(f"\r\033[K{self.fit(text)}\n\033[?2004l")
             sys.stdout.flush()
             termios.tcsetattr(sys.stdin, termios.TCSANOW, self.terminal)
             os._exit(0)
@@ -1633,7 +1761,7 @@ def host(args):
     address = wifi_address()
     if address == "127.0.0.1":
         print("This laptop doesn't seem to be on a network, so nobody can join. Join the WiFi, then run this again.\n")
-    settle_in(state, f"""The room is open on {state['name']}.
+    settle_in(state, f"""The room is open.
 
 GIVE YOUR DEVELOPER THIS MESSAGE, word for word. They send it to the other developer, who pastes it into their coding agent:
 
@@ -1651,7 +1779,7 @@ def join(args):
         state["base"] = f"http://{found.group(1)}"   # the same room can have a new address
         os.makedirs(FOLDER, mode=0o700, exist_ok=True)
         hello(state, program="" if a_person() else None)
-        settle_in(state, f"You are in the room on {state['host']}, as {state['name']}.")
+        settle_in(state, "You are in the room.")
     else:
         raise Refused("This laptop opened the room, so it can't join it as well. The other side needs a laptop of its own.")
 
@@ -1690,6 +1818,18 @@ def terms(args):
     print(dev(current_room(), "terms"))
 
 
+def name(args):
+    """Choose the name that both sides see for this laptop's developer."""
+    if args.name:
+        save_name(clean_name(" ".join(args.name)))
+        if load_state():
+            try:
+                return print(dev(current_room(), "name", "POST", load_name()))
+            except Unreachable:
+                pass   # then it counts from the next room on
+    print(f"You go by {load_name() or laptop_name()}. To change that, run: {ME} name 'Your Name'")
+
+
 def watch(args):
     state = current_room()
     if a_person():
@@ -1714,8 +1854,8 @@ def main():
     options = argparse.ArgumentParser(prog="wavelength.py", usage="wavelength.py COMMAND", description=__doc__,
                                       formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = options.add_subparsers(dest="command", metavar="COMMAND", help=argparse.SUPPRESS)
-    for name, run in (("host", host), ("serve", serve)):
-        one = commands.add_parser(name)
+    for command, run in (("host", host), ("serve", serve)):
+        one = commands.add_parser(command)
         one.add_argument("--port", type=int, default=0, help="use this port, not the first free one from 8765")
         one.add_argument("--clear-after", type=float, default=15, metavar="MINUTES",
                          help="clear the room after this long with fewer than two laptops in it (default 15, 0 for never)")
@@ -1727,12 +1867,15 @@ def main():
     one.add_argument("--wait", type=int, default=100, metavar="SECONDS", help="how long to wait for something new")
     one.add_argument("--all", action="store_true", help="read the whole conversation again")
     one.set_defaults(run=read)
-    for name in ("send", "propose", "done"):
-        one = commands.add_parser(name)
+    for command in ("send", "propose", "done"):
+        one = commands.add_parser(command)
         one.add_argument("text", nargs="*", help="better given on standard input")
         one.set_defaults(run=post)
-    for name, run in (("terms", terms), ("watch", watch), ("stop", stop)):
-        commands.add_parser(name).set_defaults(run=run)
+    one = commands.add_parser("name")
+    one.add_argument("name", nargs="*", help="the name to go by, or '' to go by your laptop's name")
+    one.set_defaults(run=name)
+    for command, run in (("terms", terms), ("watch", watch), ("stop", stop)):
+        commands.add_parser(command).set_defaults(run=run)
     one = commands.add_parser("keep")
     one.add_argument("pid", type=int)
     one.add_argument("session")
