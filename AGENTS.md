@@ -83,7 +83,7 @@ Every command ends with `STATUS` and `NEXT`, which say where things stand and wh
 ### The agents
 
 - **The other agent doesn't answer.** `STATUS` says whether it has joined and whether it is here. If it stopped waiting, its developer can tell it to read the room again.
-- **The agent asks for permission before every command.** Allow it to run `~/.wavelength/wavelength.py` without asking. In Claude Code, that is the rule `Bash(~/.wavelength/wavelength.py:*)`. It still can't approve anything.
+- **The agent asks for permission before every command.** Allow it to run `~/.wavelength/wavelength.py` without asking. In Claude Code, that is the rule `Bash(~/.wavelength/wavelength.py:*)`. Start it with `--allowedTools` and that rule, or add the rule under `/permissions` to keep it for good. It still can't approve anything.
 - **The command shows a live view and never ends.** It took the agent for a person, because the agent runs commands in a real terminal. Stop it and run it again with `| cat` at the end.
 - **Commands are cut off after a while.** `read` takes up to 100 seconds. If your tool allows less, use `read --wait 20` and call it more often.
 - **`Paused`, after 5 versions without agreement or 30 posts without a developer.** The agents wait for a person. Type what you want in the tab, and they carry on.
