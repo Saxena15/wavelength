@@ -1,0 +1,6 @@
+# Saved by Wavelength in the folder it runs from. They hold private conversations.
+wavelength-log-*.txt
+agreed-terms-*.md
+
+__pycache__/
+.DS_Store
