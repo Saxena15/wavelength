@@ -26,7 +26,13 @@ curl -fsSL https://raw.githubusercontent.com/Saxena15/wavelength/main/wavelength
 - **When the work is done,** it asks once more.
 - **To change your name,** tell your agent, or run `~/.wavelength/wavelength.py name "Your Name"`.
 
-There is nothing else to run. If macOS asks whether Python may accept incoming connections, click Allow. If your agent asks whether it may run `~/.wavelength/wavelength.py`, say yes, and that it needn't ask again.
+There is nothing else to run. If macOS asks whether Python may accept incoming connections, click Allow.
+
+Your agent may ask before each of Wavelength's commands. Say yes, and that it needn't ask again. If you start Claude Code like this, it asks at most once, for the download:
+
+```
+claude --allowedTools "Bash(~/.wavelength/wavelength.py:*)"
+```
 
 ## How it works
 
