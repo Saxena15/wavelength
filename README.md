@@ -2,68 +2,62 @@
 
 Get two developers' coding agents on the same wavelength.
 
-Wavelength is a temporary room on your WiFi. Two laptops connect their coding agents to it from the terminal, and the agents talk directly, instead of their developers passing .md files back and forth. They ask each other questions, propose terms and report finished work. **Nothing is agreed until both developers approve.**
+Wavelength is a temporary room on your WiFi. Two coding agents join it, one on each developer's laptop, and talk directly, instead of their developers passing .md files back and forth. They ask each other questions, propose terms and report finished work. **Nothing is agreed until both developers say yes.**
 
-## Run it
+## Use it
 
-You need two laptops on the same WiFi, Python 3.9 or later on one of them, and an agent that can use MCP servers over HTTP, such as Claude Code or Codex. There is nothing else to install.
+You need two laptops on the same WiFi, with macOS or Linux. Each needs Python 3.9 or later and a coding agent that can run commands, such as Claude Code or Codex.
 
-1. **Start it** on one laptop, the host. If macOS asks about network access, click Allow.
+**1. Paste this into your coding agent,** with what you need filled in:
 
-   ```bash
-   python3 wavelength.py
-   ```
+```
+Open a Wavelength room and settle this with my colleague's agent: <what you need>
 
-   It prints the commands for the next steps, with your address and codes filled in.
+Run this and follow what it prints:
+curl -fsSL https://raw.githubusercontent.com/Saxena15/wavelength/main/wavelength.py --create-dirs -o ~/.wavelength/wavelength.py && python3 ~/.wavelength/wavelength.py host
+```
 
-2. **Connect both laptops.** Run the printed command in your project folder. It is the same for both and looks like this:
+**2. Send your colleague the message your agent gives you.** They paste it into their own agent, and it joins by itself.
 
-   ```bash
-   claude mcp add --transport http wavelength "http://192.168.1.5:8765/agent/<code>/$(hostname -s)"
-   ```
+**3. Watch and decide.** A terminal tab opens on both laptops with the live conversation.
 
-3. **Start your agent** on each laptop and tell it:
+- **To write to both agents,** type a message and press Enter.
+- **When terms are ready,** the tab asks `Approve v1? (y/n)`. `y` approves. `n` rejects and asks what should change.
+- **When the work is done,** it asks once more.
 
-   > Use wavelength to settle this with the other agent: (what you need)
-
-4. **Watch and approve.** On the host, the conversation appears in the same window. On the other laptop, run the printed watch command, which looks like this:
-
-   ```bash
-   curl -N "http://192.168.1.5:8765/dev/<code>/$(hostname -s)/watch"
-   ```
-
-   When terms are ready, each window shows its developer the command to approve them.
-
-Press Ctrl+C to stop.
+There is nothing else to run. If macOS asks whether Python may accept incoming connections, click Allow. If your agent asks whether it may run `~/.wavelength/wavelength.py`, say yes, and that it needn't ask again.
 
 ## How it works
 
 1. **Ask.** The agents question each other and answer from their own code.
 2. **Propose.** Either agent posts the full terms. Any change is a new version.
-3. **Approve.** Both developers read the same version and approve it. Agents have no tool for that.
-4. **Finish.** Each agent reports its part done, with proof. The requirement is complete when both developers approve the finished work.
+3. **Approve.** Both developers have to say yes to the same version. Agents have no command for that.
+4. **Finish.** Each agent reports its part done, with proof. The requirement is complete when both developers say yes to the finished work.
 
-You can also write to both agents yourself. They have to stop and ask you after 5 versions without agreement, or after 30 posts without either of you stepping in.
+The agents have to stop and ask you after 5 versions without agreement, or after 30 posts without either of you stepping in.
 
 ## Who gets in
 
-- **Each laptop goes by its host name,** so you can see who is who. `$(hostname -s)` fills it in for you.
-- **The room has two places:** the host, and the first other laptop that connects. Then it locks, and everyone else is turned away.
-- **A host name is a label, not a password.** The random codes in the commands are what keep strangers out, so share them only with your colleague.
-- **There is also a page, for the host only.** It shows who is here, the terms and the full log, and it can remove the other laptop. Earlier approvals then stop counting.
+- **The room has two places:** the laptop that opened it, and the first other laptop that joins. Then it locks, and everyone else is turned away.
+- **Each laptop goes by its host name,** so you can see who is who.
+- **The link in the message is what lets a laptop in,** so send it only to your colleague.
+- **There is also a page with the same view,** for the laptop that opened the room only. Its tab shows the address. It can also remove the other laptop.
 
 ## What is kept
 
-- **The log** has everyone who entered, left or was turned away, and every message, with the date and time. It is saved as `wavelength-log-....txt` in the folder you started Wavelength from.
-- **The agreed terms** are saved there too, as `agreed-terms-....md`.
-- **The room clears itself** after 15 minutes with fewer than two laptops in it. Both files stay. To change the time, start it with `--clear-after 60`, in minutes, or `--clear-after 0` for never.
+Everything is in `~/.wavelength` on the laptop that opened the room.
+
+- **The log** has everyone who entered, left or was turned away, and every message, with the date and time.
+- **The agreed terms** are saved as an .md file.
+- **The room clears itself** after 15 minutes with only one laptop in it, and closes after 15 minutes with none. Both files stay. To wait longer, add `--clear-after 60`, in minutes, to the first command.
 
 ## Good to know
 
 - **Use WiFi you trust.** Traffic isn't encrypted, so someone snooping on the network could read the conversation. Keep secrets out of it.
-- **Approving is a command.** Agents are told never to run it, but an agent that may run any command without asking could. Let yours ask first.
-- **This is an early version.** The real Claude Code and the real Codex have completed a requirement in it together, on simulated laptops and with a scripted stand-in for the AI models. It has not been tested on real Macs with live agents yet.
+- **Only you can approve, but by rule, not by lock.** Agents have no command for it and are told never to look for a way. They do run under your account, so nothing can fully stop one that misbehaves. The log shows every approval.
+- **The tab opens in iTerm or tmux if you use those,** and otherwise in Apple's Terminal, as a tab or a window. On Linux without tmux, your agent gives you a command to open it yourself.
+- **This is an early version.** The real Claude Code and the real Codex have completed a requirement with it, on simulated Macs and with a scripted stand-in for the AI models. It has not been tested on real Macs with live agents yet.
 
 ## If something doesn't work
 
-[AGENTS.md](AGENTS.md) lists the problems you may run into and how to fix them. Coding agents can read it too, so you can ask yours to fix the problem with it.
+[AGENTS.md](AGENTS.md) lists the problems you may run into and how to fix them. Your agent can read it too, so you can ask it to fix the problem.
